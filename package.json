@@ -1,11 +1,12 @@
 {
   "name": "vuln-report-kit",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Local-first toolkit for vulnerability cases, reports, templates, secret review, sanitization, dashboards and exports.",
   "main": "main.js",
   "scripts": {
     "dev": "echo 'This plugin ships as plain main.js. Copy manifest.json, main.js and styles.css into your vault plugin folder.'",
-    "build": "echo 'No build step required.'"
+    "build": "echo 'No build step required.'",
+    "test": "node --test"
   },
   "keywords": [
     "obsidian",

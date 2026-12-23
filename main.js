@@ -9,12 +9,11 @@ const {
 	normalizePath
 } = require('obsidian');
 
-const PLUGIN_VERSION = '1.1.0';
+const PLUGIN_VERSION = '1.1.1';
 
 const DEFAULT_SETTINGS = {
 	interfaceMode: 'light',
 	rootFolder: 'Vulnerability Research',
-	defaultLanguage: 'English',
 	defaultSeverity: 'Medium',
 	defaultStatus: 'idea',
 	defaultTemplatePackSource: '_vuln-template-pack',
@@ -30,6 +29,7 @@ const DEFAULT_SETTINGS = {
 	scanGoogleApiKeys: true,
 	scanSlackTokens: true,
 	scanStripeKeys: true,
+	scanServiceTokens: true,
 	scanGenericSecrets: true,
 	scanCookies: true,
 	scanSessionIds: true,
@@ -41,7 +41,6 @@ const DEFAULT_SETTINGS = {
 	sanitizeEmails: true,
 	sanitizePrivateIps: true,
 	sanitizeLocalhostUrls: true,
-	sanitizeTokens: true,
 	sanitizeAuthorizationHeaders: true,
 	sanitizePrivateKeys: true,
 	sanitizeAwsKeys: true,
@@ -49,6 +48,8 @@ const DEFAULT_SETTINGS = {
 	sanitizeGoogleApiKeys: true,
 	sanitizeSlackTokens: true,
 	sanitizeStripeKeys: true,
+	sanitizeServiceTokens: true,
+	sanitizeGenericSecrets: true,
 	sanitizeJwtTokens: true,
 	sanitizeCookies: true,
 	sanitizePasswords: true,
@@ -383,132 +384,261 @@ Before publishing or sending a report:
 `
 };
 
+const REPORT_LANGUAGE = 'English';
+
+// Text formats read by the secret scanner. Everything else is listed as not scanned.
+const SCANNABLE_EXTENSIONS = [
+	'md', 'txt', 'json', 'jsonl', 'csv', 'tsv', 'yaml', 'yml', 'xml', 'html', 'htm', 'svg', 'css', 'js', 'ts', 'log',
+	'http', 'burp', 'har', 'env', 'ini', 'conf', 'cfg', 'toml', 'properties', 'pem', 'key', 'eml', 'sql', 'sh', 'ps1',
+	'py', 'php', 'rb', 'java', 'go', 'cs', 'canvas', 'curl', 'req', 'graphql'
+];
+const MAX_SCAN_BYTES = 5 * 1024 * 1024;
+
+const PLACEHOLDER_SOURCE = '<\\s*(?:REDACTED(?:_[A-Z0-9_]+)?|PRIVATE_KEY_REDACTED|EMAIL|PRIVATE_IP|LOCAL_URL|USER|PASSWORD)\\s*>';
+
+// Separator between a key and its value: key=value, "key": "value", \"key\":\"value\", **Key:** value.
+const SEPARATOR = '\\\\?["\'`*]{0,2}[ \\t]*[:=]>?\\*{0,2}[ \\t]*`?';
+
+// Quoted value, also when escaped inside another string or cut before the closing quote.
+function quotedValue(min) {
+	return `\\\\"(?!<>)(?:[^"\\\\\\n]|\\\\[^"\\n]){${min},}(?:\\\\")?`
+		+ `|"(?!<>(?:"|$))(?:\\\\.|[^"\\\\\\n]){${min},}"?`
+		+ `|'(?!<>(?:'|$))(?:\\\\.|[^'\\\\\\n]){${min},}'?`;
+}
+
+function assignmentRegex(keys, quotedMin, bareValue) {
+	return new RegExp(`\\b(${keys})(${SEPARATOR})(${quotedValue(quotedMin)}|${bareValue})`, 'gi');
+}
+
+// Replace the value of an assignment while keeping its key, separator and quotes.
+function redactAssignment(placeholder) {
+	return (match, key, separator, value) => {
+		const quote = (value.match(/^(?:\\"|"|')/) || [''])[0];
+		const closed = quote && value.length > quote.length && value.endsWith(quote);
+		const inner = value.slice(quote.length, closed ? -quote.length : undefined);
+		if (new RegExp(`^${PLACEHOLDER_SOURCE}$`, 'i').test(inner)) return match;
+		return `${key}${separator}${quote}${placeholder}${closed ? quote : ''}`;
+	};
+}
+
+// Single source of truth for the scanner and the sanitizer. Rules are applied in order.
+// The scanner tests lines in which existing placeholders are masked as "<>".
+// Regexes must not use lookbehind: older iOS versions do not support it.
 const SECRET_PATTERNS = [
 	{
 		name: 'Private key block',
 		severity: 'high',
 		settingKey: 'scanPrivateKeys',
+		sanitizeKey: 'sanitizePrivateKeys',
 		recommendation: 'Remove the private key block or replace it with <REDACTED_PRIVATE_KEY> before sharing.',
-		regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i
+		// A complete block, or a truncated one: the header plus the key-like lines that follow it.
+		regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|[^\r\n]*(?:\r?\n[ \t>]*(?:[A-Za-z0-9+/=]+[.…]*|(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n]*)?[ \t]*(?=\r?\n|$))*)/gi,
+		replacement: '<REDACTED_PRIVATE_KEY>'
 	},
 	{
 		name: 'Authorization header',
 		severity: 'high',
 		settingKey: 'scanAuthorizationHeaders',
+		sanitizeKey: 'sanitizeAuthorizationHeaders',
 		recommendation: 'Redact the Authorization header before publishing or sending the report.',
-		regex: /\bAuthorization:\s*(Bearer|Basic|Token|ApiKey|JWT)\s+[^\s`'"<>]{8,}/i
+		// Schemes with several parameters: redact up to the end of the line.
+		regex: new RegExp(`\\b(Authorization)(${SEPARATOR}\\\\?["']?)(Digest|AWS4-HMAC-SHA256|OAuth|Hawk|Signature)[ \\t]+(?!<>[ \\t]*$)[^\\r\\n]{4,}`, 'gi'),
+		replacement: '$1$2$3 <REDACTED_TOKEN>'
+	},
+	{
+		name: 'Authorization header',
+		severity: 'high',
+		settingKey: 'scanAuthorizationHeaders',
+		sanitizeKey: 'sanitizeAuthorizationHeaders',
+		recommendation: 'Redact the Authorization header before publishing or sending the report.',
+		regex: new RegExp(`\\b(Authorization)(${SEPARATOR}\\\\?["']?)(Bearer|Basic|Token|ApiKey|JWT|Negotiate|NTLM)[ \\t]+[^\\r\\n\`'"<>\\\\]{4,}`, 'gi'),
+		replacement: (match, key, separator, scheme) => `${key}${separator}${scheme} ${/^basic$/i.test(scheme) ? '<REDACTED_BASIC_AUTH>' : '<REDACTED_TOKEN>'}`
+	},
+	{
+		name: 'Authorization header',
+		severity: 'high',
+		settingKey: 'scanAuthorizationHeaders',
+		sanitizeKey: 'sanitizeAuthorizationHeaders',
+		recommendation: 'Redact the Authorization header before publishing or sending the report.',
+		// No scheme or an unknown one: require a digit so that ordinary prose is left alone.
+		regex: new RegExp(`\\b(Authorization)(${SEPARATOR}\\\\?["']?(?:[A-Za-z][A-Za-z0-9_-]{0,30}[ \\t]+)?)(?=[^\\s\`'"<>\\\\]*\\d)[^\\s\`'"<>\\\\]{12,}`, 'gi'),
+		replacement: '$1$2<REDACTED_TOKEN>'
 	},
 	{
 		name: 'Bearer token',
 		severity: 'high',
 		settingKey: 'scanAuthorizationHeaders',
+		sanitizeKey: 'sanitizeAuthorizationHeaders',
 		recommendation: 'Replace the bearer value with Bearer <REDACTED_TOKEN>.',
-		regex: /\bBearer\s+[A-Za-z0-9._\-+/=]{20,}\b/i
+		regex: /\bBearer[ \t]+[A-Za-z0-9._\-+/=~]{20,}/gi,
+		replacement: 'Bearer <REDACTED_TOKEN>'
 	},
 	{
 		name: 'JWT token',
 		severity: 'high',
 		settingKey: 'scanJwtTokens',
+		sanitizeKey: 'sanitizeJwtTokens',
 		recommendation: 'Replace the JWT with <REDACTED_JWT> and verify that screenshots do not expose it.',
-		regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/
+		regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+		replacement: '<REDACTED_JWT>'
 	},
 	{
 		name: 'AWS access key',
 		severity: 'high',
 		settingKey: 'scanAwsKeys',
+		sanitizeKey: 'sanitizeAwsKeys',
 		recommendation: 'Remove the key and rotate it if it was ever real.',
-		regex: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/
+		regex: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/g,
+		replacement: '<REDACTED_AWS_ACCESS_KEY>'
 	},
 	{
 		name: 'AWS secret access key assignment',
 		severity: 'high',
 		settingKey: 'scanAwsKeys',
+		sanitizeKey: 'sanitizeAwsKeys',
 		recommendation: 'Remove the AWS secret value and rotate it if it was ever real.',
-		regex: /\baws(.{0,20})?(secret|secret_access_key|secretAccessKey).{0,10}[:=]\s*["']?[A-Za-z0-9/+=]{35,}["']?/i
+		regex: /\b(aws.{0,20}?secret.{0,25}?[:=][ \t]*\\?["']?)[A-Za-z0-9/+=]{35,}/gi,
+		replacement: '$1<REDACTED_AWS_SECRET>'
 	},
 	{
 		name: 'GitHub token',
 		severity: 'high',
 		settingKey: 'scanGitHubTokens',
+		sanitizeKey: 'sanitizeGitHubTokens',
 		recommendation: 'Replace the token with <REDACTED_GITHUB_TOKEN> and rotate it if it was ever real.',
-		regex: /\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/
+		regex: /\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+		replacement: '<REDACTED_GITHUB_TOKEN>'
+	},
+	{
+		name: 'GitLab, npm or Anthropic token',
+		severity: 'high',
+		settingKey: 'scanServiceTokens',
+		sanitizeKey: 'sanitizeServiceTokens',
+		recommendation: 'Replace the token with <REDACTED_TOKEN> and rotate it if it was ever real.',
+		regex: /\b(?:glpat-[A-Za-z0-9_.-]{16,}|npm_[A-Za-z0-9]{30,}|sk-ant-[A-Za-z0-9_-]{16,})/g,
+		replacement: '<REDACTED_TOKEN>'
 	},
 	{
 		name: 'Google API key',
 		severity: 'high',
 		settingKey: 'scanGoogleApiKeys',
+		sanitizeKey: 'sanitizeGoogleApiKeys',
 		recommendation: 'Replace the key with <REDACTED_GOOGLE_API_KEY> and review API key restrictions.',
-		regex: /\bAIza[0-9A-Za-z\-_]{30,}\b/
+		regex: /\bAIza[0-9A-Za-z\-_]{30,}/g,
+		replacement: '<REDACTED_GOOGLE_API_KEY>'
 	},
 	{
 		name: 'Slack token',
 		severity: 'high',
 		settingKey: 'scanSlackTokens',
+		sanitizeKey: 'sanitizeSlackTokens',
 		recommendation: 'Replace the Slack token with <REDACTED_SLACK_TOKEN> and rotate it if it was ever real.',
-		regex: /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/
+		regex: /\bxox[baprs]-[A-Za-z0-9-]{20,}/g,
+		replacement: '<REDACTED_SLACK_TOKEN>'
+	},
+	{
+		name: 'Slack webhook URL',
+		severity: 'high',
+		settingKey: 'scanSlackTokens',
+		sanitizeKey: 'sanitizeSlackTokens',
+		recommendation: 'Replace the webhook URL with <REDACTED_SLACK_WEBHOOK> and revoke it if it was ever real.',
+		regex: /https?:\/\/hooks\.slack\.com\/[A-Za-z0-9_/-]{8,}/gi,
+		replacement: '<REDACTED_SLACK_WEBHOOK>'
 	},
 	{
 		name: 'Stripe secret key',
 		severity: 'high',
 		settingKey: 'scanStripeKeys',
+		sanitizeKey: 'sanitizeStripeKeys',
 		recommendation: 'Replace the Stripe key with <REDACTED_STRIPE_KEY> and rotate it if it was ever real.',
-		regex: /\bsk_(live|test)_[A-Za-z0-9]{16,}\b/
+		regex: /\bsk_(live|test)_[A-Za-z0-9]{16,}\b/g,
+		replacement: '<REDACTED_STRIPE_KEY>'
 	},
 	{
 		name: 'Basic-auth URL',
 		severity: 'high',
 		settingKey: 'scanBasicAuthUrls',
+		sanitizeKey: 'sanitizeBasicAuthUrls',
 		recommendation: 'Remove credentials from the URL and replace them with https://<USER>:<PASSWORD>@host.',
-		regex: /https?:\/\/[^\s/:@]+:[^\s/@]+@[^\s)\]'"`]+/i
+		regex: /(https?:\/\/)[^\s/:@]+:(?!<>@)[^\s/@]+@([^\s)\]'"`]+)/gi,
+		replacement: '$1<USER>:<PASSWORD>@$2'
 	},
 	{
 		name: 'Cookie header',
 		severity: 'medium',
 		settingKey: 'scanCookies',
+		sanitizeKey: 'sanitizeCookies',
 		recommendation: 'Replace Cookie and Set-Cookie values with <REDACTED_COOKIE>.',
-		regex: /\b(Cookie|Set-Cookie):\s*[^\n]{8,}/i
+		regex: /\b(Set-Cookie|Cookie):(?![ \t]*<>[ \t]*$)[ \t]*[^\s][^\r\n]*/gi,
+		replacement: '$1: <REDACTED_COOKIE>'
+	},
+	{
+		name: 'Cookie header',
+		severity: 'medium',
+		settingKey: 'scanCookies',
+		sanitizeKey: 'sanitizeCookies',
+		recommendation: 'Replace Cookie and Set-Cookie values with <REDACTED_COOKIE>.',
+		// Quoted keys, as in JSON or dictionaries.
+		regex: new RegExp(`\\b(Set-Cookie|Cookie)(\\\\?["'][ \\t]*:[ \\t]*)(${quotedValue(1)})`, 'gi'),
+		replacement: redactAssignment('<REDACTED_COOKIE>')
 	},
 	{
 		name: 'Session identifier',
 		severity: 'medium',
 		settingKey: 'scanSessionIds',
+		sanitizeKey: 'sanitizeCookies',
 		recommendation: 'Replace session identifiers with <REDACTED_SESSION>.',
-		regex: /\b(PHPSESSID|JSESSIONID|sessionid|session_id|sid|sessid)\s*=\s*[A-Za-z0-9._\-]{10,}/i
+		regex: assignmentRegex('PHPSESSID|JSESSIONID|sessionid|session_id|sid|sessid', 10, '[A-Za-z0-9._%\\-]{10,}'),
+		replacement: redactAssignment('<REDACTED_SESSION>')
 	},
 	{
 		name: 'Generic secret assignment',
 		severity: 'medium',
 		settingKey: 'scanGenericSecrets',
+		sanitizeKey: 'sanitizeGenericSecrets',
 		recommendation: 'Check whether the value is a real secret and replace it with a clear placeholder.',
-		regex: /\b(api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|secret|private[_-]?token)\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{16,}["']?/i
+		regex: assignmentRegex('[A-Za-z0-9_-]{0,40}(?:api[_-]?key|token|secret(?:[_-]?(?:access[_-]?)?key)?)', 8, '[A-Za-z0-9_\\-./+=~%]{16,}'),
+		replacement: redactAssignment('<REDACTED_SECRET>')
 	},
 	{
 		name: 'Password-like assignment',
 		severity: 'medium',
 		settingKey: 'scanPasswords',
+		sanitizeKey: 'sanitizePasswords',
 		recommendation: 'Replace the password-like value with <REDACTED_PASSWORD>.',
-		regex: /\b(pass(word)?|pwd)\s*[:=]\s*["']?[^\s"']{8,}/i
+		regex: assignmentRegex(
+			'[A-Za-z0-9_-]{0,40}(?:password|passwd|passphrase)|(?:[A-Za-z0-9_-]{0,40}[_-])?(?:pass|pwd)',
+			1,
+			'(?!<>|\\\\?["\']|(?:null|true|false|none|undefined)(?:[\\s,;}\\]]|$))[^\\s"\']{3,}[^\\s"\'`,]'
+		),
+		replacement: redactAssignment('<REDACTED_PASSWORD>')
 	},
 	{
 		name: 'Email address',
 		severity: 'low',
 		settingKey: 'scanEmails',
+		sanitizeKey: 'sanitizeEmails',
 		recommendation: 'Redact personal or non-public email addresses when preparing a public report.',
-		regex: /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i
+		regex: /\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,255}\.[A-Z]{2,}\b/gi,
+		replacement: '<EMAIL>'
 	},
 	{
 		name: 'Private IP address',
 		severity: 'low',
 		settingKey: 'scanPrivateIps',
+		sanitizeKey: 'sanitizePrivateIps',
 		recommendation: 'Replace private/internal IP addresses with <PRIVATE_IP> when they are not needed.',
-		regex: /\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/
+		regex: /\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/g,
+		replacement: '<PRIVATE_IP>'
 	},
 	{
 		name: 'Localhost URL',
 		severity: 'low',
 		settingKey: 'scanLocalhostUrls',
+		sanitizeKey: 'sanitizeLocalhostUrls',
 		recommendation: 'Replace local URLs with <LOCAL_URL> when preparing generalized public material.',
-		regex: /https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?[^\s)\]'"`]*/i
+		regex: /https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?[^\s)\]'"`]*/gi,
+		replacement: '<LOCAL_URL>'
 	}
 ];
 
@@ -786,7 +916,7 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 			category: 'idor',
 			severity: 'Medium',
 			status: 'testing',
-			language: this.settings.defaultLanguage || DEFAULT_SETTINGS.defaultLanguage,
+			language: REPORT_LANGUAGE,
 			cwe: 'CWE-639',
 			cvss: '',
 			disclosure: 'private'
@@ -841,7 +971,8 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 		const rootFolder = normalizePath(this.settings.rootFolder || DEFAULT_SETTINGS.rootFolder);
 		const files = this.app.vault.getMarkdownFiles()
 			.filter((file) => file.basename === '00-overview')
-			.filter((file) => file.parent && file.parent.path.startsWith(rootFolder + '/'));
+			.filter((file) => file.parent && file.parent.path.startsWith(rootFolder + '/'))
+			.filter((file) => !this.isReservedPath(file.path));
 
 		const cases = [];
 		for (const file of files) {
@@ -1152,29 +1283,14 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 			return;
 		}
 
-		const files = this.getCaseMarkdownFiles(caseFolder)
-			.filter((file) => !isGeneratedFile(file.basename) && file.basename !== '08-article-draft')
-			.sort((a, b) => a.path.localeCompare(b.path));
-
-		if (files.length === 0) {
+		const content = await this.buildFinalReport(caseFolder);
+		if (!content) {
 			new Notice('No Markdown files found in the current case folder.');
 			return;
 		}
 
-		const chunks = [];
-		chunks.push(`# Final Vulnerability Report\n`);
-		chunks.push(`Generated: ${new Date().toISOString()}\n`);
-		chunks.push(`Source folder: \`${caseFolder}\`\n`);
-
-		for (const file of files) {
-			const raw = await this.app.vault.read(file);
-			const body = stripFrontmatter(raw).trim();
-			if (!body) continue;
-			chunks.push(`\n---\n\n<!-- Source: ${file.name} -->\n\n${body}\n`);
-		}
-
 		const outputPath = `${caseFolder}/99-final-report.md`;
-		const outputFile = await this.createOrOverwriteFile(outputPath, chunks.join('\n'));
+		const outputFile = await this.createOrOverwriteFile(outputPath, content);
 		new Notice('Final report generated.');
 		await this.app.workspace.getLeaf(false).openFile(outputFile);
 	}
@@ -1190,9 +1306,13 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 	}
 
 	async runSecretScanForCase(caseFolder, options = {}) {
-		const files = this.getCaseMarkdownFiles(caseFolder)
-			.filter((file) => file.basename !== 'secret-scan-report')
+		const allFiles = this.getFilesUnderFolder(caseFolder)
+			.filter((file) => file.path !== `${caseFolder}/secret-scan-report.md`)
 			.sort((a, b) => a.path.localeCompare(b.path));
+		const files = allFiles.filter(isScannableFile);
+		const unscannedFiles = allFiles
+			.filter((file) => !isScannableFile(file))
+			.map((file) => file.path.substring(caseFolder.length + 1));
 
 		const enabledPatterns = getEnabledSecretPatterns(this.settings);
 		const findings = [];
@@ -1207,37 +1327,38 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 					return;
 				}
 
-				for (const pattern of enabledPatterns) {
-					pattern.regex.lastIndex = 0;
-					if (pattern.regex.test(line)) {
-						findings.push({
-							file: file.name,
-							path: file.path,
-							line: idx + 1,
-							name: pattern.name,
-							severity: pattern.severity,
-							recommendation: pattern.recommendation || 'Review and redact this value if needed.',
-							excerpt: safeExcerpt(line)
-						});
-					}
+				for (const pattern of matchSecretPatterns(line, enabledPatterns, this.settings)) {
+					findings.push({
+						file: file.path.substring(caseFolder.length + 1),
+						path: file.path,
+						line: idx + 1,
+						name: pattern.name,
+						severity: pattern.severity,
+						recommendation: pattern.recommendation || 'Review and redact this value if needed.',
+						excerpt: safeExcerpt(line)
+					});
 				}
 			});
 		}
 
 		const report = buildScanReport(caseFolder, findings, {
 			ignoredLines,
-			enabledPatterns: enabledPatterns.length
+			enabledPatterns: new Set(enabledPatterns.map((pattern) => pattern.name)).size,
+			scannedFiles: files.length,
+			unscannedFiles
 		});
 		const outputFile = await this.createOrOverwriteFile(`${caseFolder}/secret-scan-report.md`, report);
 
 		if (options.showNotice !== false) {
-			new Notice(findings.length ? `Secret scan completed: ${findings.length} finding(s).` : 'Secret scan completed: no findings.');
+			const result = findings.length ? `${findings.length} finding(s)` : 'no findings';
+			const unscanned = unscannedFiles.length ? ` ${unscannedFiles.length} file(s) not scanned: review them manually.` : '';
+			new Notice(`Secret scan completed: ${result}.${unscanned}`);
 		}
 		if (options.openReport) {
 			await this.app.workspace.getLeaf(false).openFile(outputFile);
 		}
 
-		return { findings, outputFile };
+		return { findings, unscannedFiles, outputFile };
 	}
 
 	async createSanitizedPublicCopy() {
@@ -1251,18 +1372,22 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 			await this.runSecretScanForCase(caseFolder, { openReport: false, showNotice: false });
 		}
 
-		const finalReportPath = `${caseFolder}/99-final-report.md`;
-		let sourceFile = this.app.vault.getAbstractFileByPath(finalReportPath);
-		if (!(sourceFile instanceof TFile)) {
-			sourceFile = this.app.workspace.getActiveFile();
+		let raw = null;
+		if (this.app.vault.getAbstractFileByPath(`${caseFolder}/99-final-report.md`) instanceof TFile) {
+			raw = await this.getCurrentFinalReport(caseFolder);
+			if (raw === null) {
+				new Notice('Public copy not created.');
+				return;
+			}
+		} else {
+			const activeFile = this.app.workspace.getActiveFile();
+			if (!(activeFile instanceof TFile)) {
+				new Notice('No source report found. Generate a final report or open a note first.');
+				return;
+			}
+			raw = await this.app.vault.read(activeFile);
 		}
 
-		if (!(sourceFile instanceof TFile)) {
-			new Notice('No source report found. Generate a final report or open a note first.');
-			return;
-		}
-
-		const raw = await this.app.vault.read(sourceFile);
 		const sanitized = sanitizeContent(raw, this.settings);
 		const outputFile = await this.createOrOverwriteFile(`${caseFolder}/99-public-report.md`, sanitized);
 		new Notice(this.settings.autoScanBeforePublicCopy ? 'Sanitized public copy created. Secret scan report also updated.' : 'Sanitized public copy created.');
@@ -1327,6 +1452,12 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 			return;
 		}
 
+		const finalReport = await this.getCurrentFinalReport(caseFolder);
+		if (finalReport === null) {
+			new Notice('Shareable archive not created.');
+			return;
+		}
+
 		const exportsFolder = this.getExportsFolder();
 		await this.ensureFolder(exportsFolder);
 		const caseName = caseFolder.split('/').pop() || 'case';
@@ -1335,27 +1466,18 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 
 		await this.runSecretScanForCase(caseFolder, { openReport: false, showNotice: false });
 
-		const finalReportFile = await this.ensureFinalReportForCase(caseFolder);
-		let publicReportContent = '';
-		if (finalReportFile instanceof TFile) {
-			const raw = await this.app.vault.read(finalReportFile);
-			publicReportContent = sanitizeContent(raw, this.settings);
-			await this.createOrOverwriteFile(`${destinationFolder}/99-public-report.md`, publicReportContent);
-		}
+		let written = 1;
+		await this.createOrOverwriteFile(`${destinationFolder}/99-public-report.md`, sanitizeContent(finalReport, this.settings));
 
 		const overviewFile = this.app.vault.getAbstractFileByPath(`${caseFolder}/00-overview.md`);
 		if (overviewFile instanceof TFile) {
 			const overviewRaw = await this.app.vault.read(overviewFile);
 			await this.createOrOverwriteFile(`${destinationFolder}/00-overview.md`, sanitizeContent(overviewRaw, this.settings));
+			written += 1;
 		}
 
-		const scanReportFile = this.app.vault.getAbstractFileByPath(`${caseFolder}/secret-scan-report.md`);
-		if (scanReportFile instanceof TFile) {
-			const scanRaw = await this.app.vault.read(scanReportFile);
-			await this.createOrOverwriteFile(`${destinationFolder}/secret-scan-report.md`, scanRaw);
-		}
-
-		const readme = buildCaseBundleReadme(caseFolder, destinationFolder, publicReportContent ? 3 : 2, 0, true);
+		// The scan report stays in the private case folder: its excerpts may still contain sensitive data.
+		const readme = buildCaseBundleReadme(caseFolder, destinationFolder, written, 0, true);
 		const readmeFile = await this.createOrOverwriteFile(`${destinationFolder}/_shareable-readme.md`, readme);
 		new Notice('Shareable case archive created. Review it manually before sharing.');
 		await this.app.workspace.getLeaf(false).openFile(readmeFile);
@@ -1401,14 +1523,11 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 		await this.app.workspace.getLeaf(false).openFile(readmeFile);
 	}
 
-	async ensureFinalReportForCase(caseFolder) {
-		const finalReportPath = `${caseFolder}/99-final-report.md`;
-		const existing = this.app.vault.getAbstractFileByPath(finalReportPath);
-		if (existing instanceof TFile) return existing;
-
+	async buildFinalReport(caseFolder) {
 		const files = this.getCaseMarkdownFiles(caseFolder)
 			.filter((file) => !isGeneratedFile(file.basename) && file.basename !== '08-article-draft')
 			.sort((a, b) => a.path.localeCompare(b.path));
+		if (!files.length) return null;
 
 		const chunks = [];
 		chunks.push(`# Final Vulnerability Report\n`);
@@ -1422,7 +1541,37 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 			chunks.push(`\n---\n\n<!-- Source: ${file.name} -->\n\n${body}\n`);
 		}
 
-		return await this.createOrOverwriteFile(finalReportPath, chunks.join('\n'));
+		const report = chunks.join('\n');
+		return `${report}\n${buildReportMarker(report)}\n`;
+	}
+
+	// Return the text of a final report that matches the current notes, or null if the user cancels.
+	// A report edited by hand is never overwritten without asking.
+	async getCurrentFinalReport(caseFolder) {
+		const finalReportPath = `${caseFolder}/99-final-report.md`;
+		const existing = this.app.vault.getAbstractFileByPath(finalReportPath);
+		const rebuilt = await this.buildFinalReport(caseFolder);
+
+		if (existing instanceof TFile) {
+			const current = await this.app.vault.read(existing);
+			if (!rebuilt) return stripReportMarker(current);
+
+			const state = compareFinalReport(current, rebuilt);
+			if (state === 'current') return stripReportMarker(current);
+			if (state === 'conflict') {
+				const choice = await this.askReportSource();
+				if (!choice) return null;
+				if (choice === 'keep') return stripReportMarker(current);
+			}
+		}
+
+		if (!rebuilt) return null;
+		await this.createOrOverwriteFile(finalReportPath, rebuilt);
+		return stripReportMarker(rebuilt);
+	}
+
+	askReportSource() {
+		return new Promise((resolve) => new ReportSourceModal(this.app, resolve).open());
 	}
 
 	getFilesUnderFolder(folderPath) {
@@ -1458,6 +1607,13 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 		}
 	}
 
+	// Templates and exports live under the root folder but are not cases.
+	isReservedPath(path) {
+		const rootFolder = normalizePath(this.settings.rootFolder || DEFAULT_SETTINGS.rootFolder);
+		return [this.getTemplatesFolder(), this.getExportsFolder(), `${rootFolder}/${DEFAULT_SETTINGS.exportFolderName}`]
+			.some((folder) => path === folder || path.startsWith(folder + '/'));
+	}
+
 	getCurrentCaseFolder() {
 		const activeFile = this.app.workspace.getActiveFile();
 		if (!activeFile) return null;
@@ -1466,6 +1622,8 @@ module.exports = class VulnReportKitPlugin extends Plugin {
 		const parentPath = activeFile.parent ? activeFile.parent.path : '';
 
 		if (!parentPath.startsWith(rootFolder + '/')) return null;
+
+		if (this.isReservedPath(parentPath)) return null;
 
 		const rest = parentPath.substring(rootFolder.length + 1);
 		const firstSegment = rest.split('/')[0];
@@ -1536,7 +1694,7 @@ class CaseModal extends Modal {
 			category: 'auth-bypass',
 			severity: settings.defaultSeverity || DEFAULT_SETTINGS.defaultSeverity,
 			status: settings.defaultStatus || DEFAULT_SETTINGS.defaultStatus,
-			language: settings.defaultLanguage || DEFAULT_SETTINGS.defaultLanguage,
+			language: REPORT_LANGUAGE,
 			cwe: '',
 			cvss: '',
 			disclosure: 'private'
@@ -1628,16 +1786,6 @@ class CaseModal extends Modal {
 				.onChange((value) => this.data.disclosure = value));
 
 		new Setting(contentEl)
-			.setName('Report language')
-			.addDropdown((dropdown) => dropdown
-				.addOptions({
-					'English': 'English',
-					'Italian': 'Italian'
-				})
-				.setValue(this.data.language)
-				.onChange((value) => this.data.language = value));
-
-		new Setting(contentEl)
 			.addButton((button) => button
 				.setButtonText('Create case')
 				.setCta()
@@ -1685,6 +1833,35 @@ class StatusModal extends Modal {
 
 	onClose() {
 		this.contentEl.empty();
+	}
+}
+
+class ReportSourceModal extends Modal {
+	constructor(app, onChoice) {
+		super(app);
+		this.onChoice = onChoice;
+		this.choice = null;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl('h2', { text: 'Final report differs from the case notes' });
+		contentEl.createEl('p', { text: '99-final-report.md may contain manual edits, and it does not match the current notes. Rebuilding it discards those edits. Keeping it leaves out later changes to the notes, including redactions.' });
+
+		const choose = (choice) => {
+			this.choice = choice;
+			this.close();
+		};
+		new Setting(contentEl)
+			.addButton((button) => button.setButtonText('Rebuild from notes').setCta().onClick(() => choose('rebuild')))
+			.addButton((button) => button.setButtonText('Use existing report').onClick(() => choose('keep')))
+			.addButton((button) => button.setButtonText('Cancel').onClick(() => choose(null)));
+	}
+
+	onClose() {
+		this.contentEl.empty();
+		this.onChoice(this.choice);
 	}
 }
 
@@ -1985,16 +2162,6 @@ class VulnReportKitSettingTab extends PluginSettingTab {
 				}));
 
 		new Setting(containerEl)
-			.setName('Default language')
-			.addDropdown((dropdown) => dropdown
-				.addOptions({ English: 'English', Italian: 'Italian' })
-				.setValue(this.plugin.settings.defaultLanguage)
-				.onChange(async (value) => {
-					this.plugin.settings.defaultLanguage = value;
-					await this.plugin.saveSettings();
-				}));
-
-		new Setting(containerEl)
 			.setName('Default severity')
 			.addDropdown((dropdown) => dropdown
 				.addOptions({
@@ -2039,7 +2206,7 @@ class VulnReportKitSettingTab extends PluginSettingTab {
 		containerEl.createEl('p', { text: 'The scanner is local and regex-based. Disable noisy categories here to reduce false positives.' });
 
 		this.addToggle(containerEl, 'Auto-scan before public copy', 'Update secret-scan-report.md automatically before creating 99-public-report.md.', 'autoScanBeforePublicCopy');
-		this.addToggle(containerEl, 'Ignore already redacted placeholders', 'Skip lines containing placeholders such as <REDACTED>, <EMAIL>, or <PRIVATE_IP>.', 'ignoreRedactedValues');
+		this.addToggle(containerEl, 'Ignore already redacted placeholders', 'Do not report placeholders such as <REDACTED>, <EMAIL>, or <PRIVATE_IP>. The rest of the line is still scanned.', 'ignoreRedactedValues');
 		this.addToggle(containerEl, 'Ignore marked lines', 'Skip lines containing vrk-ignore, secret-scan-ignore, or vuln-report-kit-ignore.', 'ignoreScanComments');
 
 		this.addToggle(containerEl, 'Scan private keys', 'Detect PEM private key blocks.', 'scanPrivateKeys');
@@ -2048,8 +2215,9 @@ class VulnReportKitSettingTab extends PluginSettingTab {
 		this.addToggle(containerEl, 'Scan AWS keys', 'Detect AWS access keys and likely secret assignments.', 'scanAwsKeys');
 		this.addToggle(containerEl, 'Scan GitHub tokens', 'Detect ghp/gho/ghu/ghs/ghr and github_pat tokens.', 'scanGitHubTokens');
 		this.addToggle(containerEl, 'Scan Google API keys', 'Detect AIza-style Google API keys.', 'scanGoogleApiKeys');
-		this.addToggle(containerEl, 'Scan Slack tokens', 'Detect xox-style Slack tokens.', 'scanSlackTokens');
+		this.addToggle(containerEl, 'Scan Slack tokens', 'Detect xox-style Slack tokens and webhook URLs.', 'scanSlackTokens');
 		this.addToggle(containerEl, 'Scan Stripe keys', 'Detect sk_live and sk_test keys.', 'scanStripeKeys');
+		this.addToggle(containerEl, 'Scan GitLab, npm and Anthropic tokens', 'Detect glpat, npm_ and sk-ant tokens.', 'scanServiceTokens');
 		this.addToggle(containerEl, 'Scan generic secrets', 'Detect api_key, client_secret, access_token and similar assignments.', 'scanGenericSecrets');
 		this.addToggle(containerEl, 'Scan cookies', 'Detect Cookie and Set-Cookie headers.', 'scanCookies');
 		this.addToggle(containerEl, 'Scan session IDs', 'Detect PHPSESSID, JSESSIONID, sessionid and similar values.', 'scanSessionIds');
@@ -2060,7 +2228,7 @@ class VulnReportKitSettingTab extends PluginSettingTab {
 		this.addToggle(containerEl, 'Scan basic-auth URLs', 'Detect URLs containing username:password@host credentials.', 'scanBasicAuthUrls');
 
 		containerEl.createEl('h3', { text: 'Sanitization' });
-		containerEl.createEl('p', { text: 'These options control replacements used by Create sanitized public copy and by safe excerpts in scan reports.' });
+		containerEl.createEl('p', { text: 'These options control replacements used by sanitized public copies and shareable archives. Excerpts in scan reports are always sanitized.' });
 
 		this.addToggle(containerEl, 'Sanitize private keys', 'Replace private key blocks with <REDACTED_PRIVATE_KEY>.', 'sanitizePrivateKeys');
 		this.addToggle(containerEl, 'Sanitize Authorization headers', 'Replace Authorization values with explicit placeholders.', 'sanitizeAuthorizationHeaders');
@@ -2068,9 +2236,11 @@ class VulnReportKitSettingTab extends PluginSettingTab {
 		this.addToggle(containerEl, 'Sanitize AWS keys', 'Replace AWS key-like values.', 'sanitizeAwsKeys');
 		this.addToggle(containerEl, 'Sanitize GitHub tokens', 'Replace GitHub token-like values.', 'sanitizeGitHubTokens');
 		this.addToggle(containerEl, 'Sanitize Google API keys', 'Replace Google API key-like values.', 'sanitizeGoogleApiKeys');
-		this.addToggle(containerEl, 'Sanitize Slack tokens', 'Replace Slack token-like values.', 'sanitizeSlackTokens');
+		this.addToggle(containerEl, 'Sanitize Slack tokens', 'Replace Slack token-like values and webhook URLs.', 'sanitizeSlackTokens');
 		this.addToggle(containerEl, 'Sanitize Stripe keys', 'Replace Stripe secret key-like values.', 'sanitizeStripeKeys');
-		this.addToggle(containerEl, 'Sanitize cookies', 'Replace Cookie and Set-Cookie headers.', 'sanitizeCookies');
+		this.addToggle(containerEl, 'Sanitize GitLab, npm and Anthropic tokens', 'Replace glpat, npm_ and sk-ant tokens.', 'sanitizeServiceTokens');
+		this.addToggle(containerEl, 'Sanitize generic secrets', 'Replace api_key, client_secret, access_token and similar values.', 'sanitizeGenericSecrets');
+		this.addToggle(containerEl, 'Sanitize cookies', 'Replace Cookie and Set-Cookie headers and session IDs.', 'sanitizeCookies');
 		this.addToggle(containerEl, 'Sanitize passwords', 'Replace password-like assignments.', 'sanitizePasswords');
 		this.addToggle(containerEl, 'Sanitize emails', 'Replace email addresses with <EMAIL>.', 'sanitizeEmails');
 		this.addToggle(containerEl, 'Sanitize private IPs', 'Replace private IP addresses with <PRIVATE_IP>.', 'sanitizePrivateIps');
@@ -2555,9 +2725,8 @@ function buildCaseBundleReadme(caseFolder, destinationFolder, copied, skipped, s
 		lines.push('');
 		lines.push('- `99-public-report.md`: sanitized public report generated from the final report.');
 		lines.push('- `00-overview.md`: sanitized overview metadata.');
-		lines.push('- `secret-scan-report.md`: local regex scan report for manual review.');
 		lines.push('');
-		lines.push('Attachments are intentionally not copied into this shareable folder. Add only the evidence you have manually reviewed.');
+		lines.push('The secret scan report stays in the private case folder and must not be shared. Attachments are intentionally not copied into this shareable folder. Add only the evidence you have manually reviewed.');
 	} else {
 		lines.push('## What this contains');
 		lines.push('');
@@ -2638,6 +2807,12 @@ function isTextLikeFile(file) {
 	return ['md', 'txt', 'json', 'csv', 'yaml', 'yml', 'xml', 'html', 'css', 'js', 'ts', 'log', 'http', 'burp'].includes(ext);
 }
 
+function isScannableFile(file) {
+	const name = String(file.name || '').toLowerCase();
+	const known = SCANNABLE_EXTENSIONS.includes(String(file.extension || '').toLowerCase()) || name.startsWith('.env');
+	return known && !(file.stat && file.stat.size > MAX_SCAN_BYTES);
+}
+
 function buildScanReport(caseFolder, findings, meta = {}) {
 	const lines = [];
 	const generated = new Date().toISOString();
@@ -2653,6 +2828,8 @@ function buildScanReport(caseFolder, findings, meta = {}) {
 	lines.push('## Summary');
 	lines.push('');
 	lines.push(`- Enabled patterns: ${meta.enabledPatterns || 0}`);
+	lines.push(`- Files scanned: ${meta.scannedFiles || 0}`);
+	lines.push(`- Files not scanned: ${(meta.unscannedFiles || []).length}`);
 	lines.push(`- Ignored lines: ${meta.ignoredLines || 0}`);
 	lines.push(`- Total findings: ${findings.length}`);
 	lines.push('');
@@ -2670,8 +2847,17 @@ function buildScanReport(caseFolder, findings, meta = {}) {
 	}
 	lines.push('');
 
+	if ((meta.unscannedFiles || []).length) {
+		lines.push('## Files not scanned');
+		lines.push('');
+		lines.push('These files are binary, too large, or in an unsupported format. Review them manually:');
+		lines.push('');
+		for (const file of meta.unscannedFiles) lines.push(`- \`${file}\``);
+		lines.push('');
+	}
+
 	if (!findings.length) {
-		lines.push('No potential secrets found.');
+		lines.push('No potential secrets found in the scanned files.');
 		return lines.join('\n');
 	}
 
@@ -2716,81 +2902,63 @@ function buildScanReport(caseFolder, findings, meta = {}) {
 
 function sanitizeContent(content, settings = DEFAULT_SETTINGS) {
 	let output = String(content || '');
-
-	const legacyTokenSanitizer = settings.sanitizeTokens !== false;
-
-	if (legacyTokenSanitizer && settings.sanitizePrivateKeys !== false) {
-		output = output.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '<REDACTED_PRIVATE_KEY>');
+	for (const rule of SECRET_PATTERNS) {
+		if (settings[rule.sanitizeKey] === false) continue;
+		output = output.replace(rule.regex, rule.replacement);
 	}
-
-	if (legacyTokenSanitizer && settings.sanitizeAuthorizationHeaders !== false) {
-		output = output.replace(/\bAuthorization:\s*Bearer\s+[^\n\r`'"<>]{8,}/gi, 'Authorization: Bearer <REDACTED_TOKEN>');
-		output = output.replace(/\bAuthorization:\s*Basic\s+[^\n\r`'"<>]{8,}/gi, 'Authorization: Basic <REDACTED_BASIC_AUTH>');
-		output = output.replace(/\bAuthorization:\s*(Token|ApiKey|JWT)\s+[^\n\r`'"<>]{8,}/gi, 'Authorization: $1 <REDACTED_TOKEN>');
-		output = output.replace(/\bBearer\s+[A-Za-z0-9._\-+/=]{20,}\b/gi, 'Bearer <REDACTED_TOKEN>');
-	}
-
-	if (legacyTokenSanitizer && settings.sanitizeJwtTokens !== false) {
-		output = output.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '<REDACTED_JWT>');
-	}
-
-	if (legacyTokenSanitizer && settings.sanitizeAwsKeys !== false) {
-		output = output.replace(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '<REDACTED_AWS_ACCESS_KEY>');
-		output = output.replace(/\baws(.{0,20})?(secret|secret_access_key|secretAccessKey).{0,10}[:=]\s*["']?[A-Za-z0-9/+=]{35,}["']?/gi, 'aws_secret_access_key=<REDACTED_AWS_SECRET>');
-	}
-
-	if (legacyTokenSanitizer && settings.sanitizeGitHubTokens !== false) {
-		output = output.replace(/\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '<REDACTED_GITHUB_TOKEN>');
-	}
-
-	if (legacyTokenSanitizer && settings.sanitizeGoogleApiKeys !== false) {
-		output = output.replace(/\bAIza[0-9A-Za-z\-_]{30,}\b/g, '<REDACTED_GOOGLE_API_KEY>');
-	}
-
-	if (legacyTokenSanitizer && settings.sanitizeSlackTokens !== false) {
-		output = output.replace(/\bxox[baprs]-[A-Za-z0-9-]{20,}\b/g, '<REDACTED_SLACK_TOKEN>');
-	}
-
-	if (legacyTokenSanitizer && settings.sanitizeStripeKeys !== false) {
-		output = output.replace(/\bsk_(live|test)_[A-Za-z0-9]{16,}\b/g, '<REDACTED_STRIPE_KEY>');
-	}
-
-	if (settings.sanitizeBasicAuthUrls !== false) {
-		output = output.replace(/(https?:\/\/)[^\s/:@]+:[^\s/@]+@([^\s)\]'"`]+)/gi, '$1<USER>:<PASSWORD>@$2');
-	}
-
-	if (settings.sanitizeCookies) {
-		output = output.replace(/\bCookie:\s*[^\n\r]+/gi, 'Cookie: <REDACTED_COOKIE>');
-		output = output.replace(/\bSet-Cookie:\s*[^\n\r]+/gi, 'Set-Cookie: <REDACTED_COOKIE>');
-		output = output.replace(/\b(PHPSESSID|JSESSIONID|sessionid|session_id|sid|sessid)\s*=\s*[A-Za-z0-9._\-]{10,}/gi, '$1=<REDACTED_SESSION>');
-	}
-
-	if (settings.sanitizePasswords) {
-		output = output.replace(/\b(pass(word)?|pwd)\s*[:=]\s*["']?[^\s"']{8,}/gi, '$1=<REDACTED_PASSWORD>');
-		output = output.replace(/\b(api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|secret|private[_-]?token)\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{16,}["']?/gi, '$1=<REDACTED_SECRET>');
-	}
-
-	if (settings.sanitizeEmails) {
-		output = output.replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '<EMAIL>');
-	}
-
-	if (settings.sanitizePrivateIps) {
-		output = output.replace(/\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/g, '<PRIVATE_IP>');
-	}
-
-	if (settings.sanitizeLocalhostUrls) {
-		output = output.replace(/https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?[^\s)\]'"`]*/gi, '<LOCAL_URL>');
-	}
-
 	return output;
 }
 
+// Names of the enabled patterns found in a line, without duplicates.
+function matchSecretPatterns(line, patterns, settings = DEFAULT_SETTINGS) {
+	const text = settings.ignoreRedactedValues !== false
+		? line.replace(new RegExp(PLACEHOLDER_SOURCE, 'gi'), '<>')
+		: line;
+	const seen = new Set();
+	return patterns.filter((pattern) => {
+		if (seen.has(pattern.name)) return false;
+		pattern.regex.lastIndex = 0;
+		if (!pattern.regex.test(text)) return false;
+		seen.add(pattern.name);
+		return true;
+	});
+}
+
+// Identify whether a final report was edited after generation, ignoring its timestamp.
+function hashReport(content) {
+	const text = stripReportMarker(content).replace(/\r\n/g, '\n').replace(/^Generated: .*$/m, '').trim();
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < text.length; i += 1) {
+		hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
+	}
+	return hash.toString(16).padStart(8, '0');
+}
+
+function buildReportMarker(report) {
+	return `<!-- vrk-report: ${hashReport(report)} -->`;
+}
+
+function stripReportMarker(content) {
+	return content.replace(/\r?\n?<!-- vrk-report: [0-9a-f]{8} -->/g, '');
+}
+
+// 'current': usable as is. 'outdated': generated and safe to rebuild. 'conflict': may hold manual edits.
+function compareFinalReport(current, rebuilt) {
+	const marker = current.match(/<!-- vrk-report: ([0-9a-f]{8}) -->/);
+	const currentHash = hashReport(current);
+	const rebuiltHash = hashReport(rebuilt);
+	if (currentHash === rebuiltHash) return 'current';
+	if (!marker) return 'conflict';
+	if (marker[1] === rebuiltHash) return 'current';
+	return marker[1] === currentHash ? 'outdated' : 'conflict';
+}
+
 function stripFrontmatter(content) {
-	return content.replace(/^---\n[\s\S]*?\n---\n?/, '');
+	return content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n)?/, '');
 }
 
 function parseFrontmatter(content) {
-	const match = content.match(/^---\n([\s\S]*?)\n---/);
+	const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
 	if (!match) return {};
 	const result = {};
 	const lines = match[1].split(/\r?\n/);
@@ -2803,36 +2971,37 @@ function parseFrontmatter(content) {
 			result[key] = '';
 			continue;
 		}
-		if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-			value = value.substring(1, value.length - 1);
+		if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) {
+			value = value.slice(1, -1).replace(/\\(["\\])/g, '$1');
+		} else if (value.length > 1 && value.startsWith("'") && value.endsWith("'")) {
+			value = value.slice(1, -1).replace(/''/g, "'");
 		}
-		result[key] = value.replace(/\\"/g, '"');
+		result[key] = value;
 	}
 	return result;
 }
 
 function setFrontmatterField(content, key, value) {
 	const normalizedValue = quoteYamlValue(value);
-	if (!content.startsWith('---\n')) {
-		return `---\n${key}: ${normalizedValue}\n---\n\n${content}`;
+	const eol = /^[^\n]*\r\n/.test(content) ? '\r\n' : '\n';
+	const opening = `---${eol}`;
+	if (!content.startsWith(opening)) {
+		return `${opening}${key}: ${normalizedValue}${eol}---${eol}${eol}${content}`;
 	}
-	const end = content.indexOf('\n---', 4);
+	const end = content.indexOf(`${eol}---`, opening.length);
 	if (end === -1) return content;
-	const frontmatter = content.substring(4, end);
-	const body = content.substring(end);
-	const regex = new RegExp(`^${escapeRegExp(key)}:\\s*.*$`, 'm');
-	let newFrontmatter;
-	if (regex.test(frontmatter)) {
-		newFrontmatter = frontmatter.replace(regex, `${key}: ${normalizedValue}`);
-	} else {
-		newFrontmatter = frontmatter.trimEnd() + `\n${key}: ${normalizedValue}`;
-	}
-	return `---\n${newFrontmatter}\n${body}`;
+	const frontmatter = content.substring(opening.length, end);
+	const regex = new RegExp(`^${escapeRegExp(key)}:.*$`, 'm');
+	const field = `${key}: ${normalizedValue}`;
+	const newFrontmatter = regex.test(frontmatter)
+		? frontmatter.replace(regex, () => field)
+		: `${frontmatter.trimEnd()}${eol}${field}`;
+	return `${opening}${newFrontmatter}${content.substring(end)}`;
 }
 
 function replaceCurrentStatusLine(content, status) {
-	if (/^- Status:\s*.*$/m.test(content)) {
-		return content.replace(/^- Status:\s*.*$/m, `- Status: ${status}`);
+	if (/^- Status:.*$/m.test(content)) {
+		return content.replace(/^- Status:.*$/m, `- Status: ${status}`);
 	}
 	return content;
 }
@@ -2852,7 +3021,7 @@ function slugify(value) {
 }
 
 function escapeYaml(value) {
-	return String(value || '').replace(/"/g, '\\"');
+	return String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ');
 }
 
 function getEnabledSecretPatterns(settings = DEFAULT_SETTINGS) {
@@ -2862,9 +3031,6 @@ function getEnabledSecretPatterns(settings = DEFAULT_SETTINGS) {
 function shouldIgnoreScanLine(line, settings = DEFAULT_SETTINGS) {
 	const value = String(line || '');
 	if (settings.ignoreScanComments !== false && /\b(vrk-ignore|secret-scan-ignore|vuln-report-kit-ignore)\b/i.test(value)) {
-		return true;
-	}
-	if (settings.ignoreRedactedValues !== false && /<\s*(REDACTED|EMAIL|PRIVATE_IP|LOCAL_URL|PRIVATE_KEY_REDACTED|REDACTED_[A-Z0-9_]+)\s*>/i.test(value)) {
 		return true;
 	}
 	return false;
@@ -2878,13 +3044,8 @@ function capitalize(value) {
 
 function safeExcerpt(line) {
 	let excerpt = line.trim();
-	excerpt = sanitizeContent(excerpt, {
-		sanitizeEmails: true,
-		sanitizePrivateIps: true,
-		sanitizeTokens: true,
-		sanitizeCookies: true,
-		sanitizePasswords: true
-	});
+	// Excerpts are always fully sanitized, whatever the user settings are.
+	excerpt = sanitizeContent(excerpt, {});
 	if (excerpt.length > 120) excerpt = excerpt.substring(0, 117) + '...';
 	return excerpt;
 }
@@ -2900,13 +3061,18 @@ function isGeneratedFile(basename) {
 		|| basename === '_vuln-report-dashboard';
 }
 
+function formatLocalDate(date) {
+	const pad = (number) => String(number).padStart(2, '0');
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 function getToday() {
-	return new Date().toISOString().slice(0, 10);
+	return formatLocalDate(new Date());
 }
 
 function formatDateFromTimestamp(timestamp) {
 	try {
-		return new Date(timestamp).toISOString().slice(0, 10);
+		return formatLocalDate(new Date(timestamp));
 	} catch (error) {
 		return '';
 	}
@@ -2914,7 +3080,8 @@ function formatDateFromTimestamp(timestamp) {
 
 function makeWikiLink(path, title) {
 	const withoutExtension = path.replace(/\.md$/i, '');
-	return `[[${withoutExtension}|${escapeTable(title)}]]`;
+	// Links are used inside tables, where the alias separator must be escaped.
+	return `[[${withoutExtension}\\|${escapeTable(title)}]]`;
 }
 
 function countBy(items, getter) {

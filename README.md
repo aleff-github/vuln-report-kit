@@ -141,7 +141,8 @@ JWTs
 AWS keys
 GitHub tokens
 Google API keys
-Slack tokens
+GitLab, npm and Anthropic tokens
+Slack tokens and webhook URLs
 Stripe secret keys
 generic API keys / client secrets / access tokens
 cookies
@@ -152,6 +153,8 @@ private IPs
 localhost URLs
 basic-auth URLs
 ```
+
+The scan covers Markdown notes and text attachments in the whole case folder. Images, other binary files, unsupported formats and files over 5 MB are listed in the report as not scanned.
 
 The sanitizer creates a public copy with placeholders such as:
 

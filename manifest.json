@@ -1,7 +1,7 @@
 {
   "id": "vuln-report-kit",
   "name": "Vuln Report Kit",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "minAppVersion": "1.6.0",
   "description": "Local-first toolkit for vulnerability research notes, disclosure reports, secret scanning, sanitized exports, templates, dashboards, and backups.",
   "author": "Aleff",
